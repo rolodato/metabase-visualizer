@@ -175,6 +175,67 @@ func main() {
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 
+	mux.HandleFunc("/api/task", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		id := r.URL.Query().Get("id")
+		if id == "" {
+			http.Error(w, `{"error":"missing id"}`, http.StatusBadRequest)
+			return
+		}
+		row := db.QueryRowContext(r.Context(), "SELECT id, task, started_at, ended_at, duration, status, details FROM task WHERE id = ?", id)
+		var (
+			resID string
+			task string
+			started time.Time
+			ended sql.NullTime
+			duration sql.NullInt64
+			status string
+			details interface{}
+		)
+		if err := row.Scan(&resID, &task, &started, &ended, &duration, &status, &details); err != nil {
+			if err == sql.ErrNoRows {
+				http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+				return
+			}
+			log.Printf("task fetch failed: %v", err)
+			http.Error(w, `{"error":"query failed"}`, http.StatusInternalServerError)
+			return
+		}
+		type taskResponse struct {
+			ID string `json:"id"`
+			Task string `json:"task"`
+			StartedAt time.Time `json:"started_at"`
+			EndedAt *time.Time `json:"ended_at,omitempty"`
+			Duration *int64 `json:"duration,omitempty"`
+			Status string `json:"status"`
+			Details json.RawMessage `json:"details,omitempty"`
+		}
+		var endPtr *time.Time
+		if ended.Valid { endPtr = &ended.Time }
+		var durPtr *int64
+		if duration.Valid { v := duration.Int64; durPtr = &v }
+		var raw json.RawMessage
+		switch v := details.(type) {
+		case nil:
+			// no-op
+		case string:
+			if v != "" { raw = json.RawMessage(v) }
+		case []byte:
+			if len(v) > 0 { raw = json.RawMessage(v) }
+		default:
+			if b, err := json.Marshal(v); err == nil { raw = json.RawMessage(b) }
+		}
+		_ = json.NewEncoder(w).Encode(taskResponse{
+			ID: resID,
+			Task: task,
+			StartedAt: started,
+			EndedAt: endPtr,
+			Duration: durPtr,
+			Status: status,
+			Details: raw,
+		})
+	})
+
 	// GET /ingest renders a barebones HTML form; POST /ingest processes the form
 	mux.HandleFunc("/ingest", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {

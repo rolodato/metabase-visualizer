@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tasks Timeline</title>
+  <meta name="robots" content="noindex,nofollow">
+  <link href="https://unpkg.com/vis-timeline@latest/styles/vis-timeline-graph2d.min.css" rel="stylesheet">
+  <style>
+    #timeline { height: 80vh; border: 1px solid #ccc; }
+    #app { display: flex; gap: 16px; }
+    #timelineWrap { flex: 1; min-width: 0; }
+    #detailsPanel { width: 360px; border: 1px solid #ccc; padding: 8px; height: 80vh; overflow: auto; }
+    #detailsPanel h2 { margin: 0 0 8px 0; font-size: 14px; }
+    #detailsContent { white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; font-size: 12px; }
+    #hoverTooltip { position: fixed; display: none; background: #fff; border: 1px solid #ccc; padding: 6px 8px; border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.15); z-index: 1000; max-width: 360px; pointer-events: none; font-size: 12px; white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+    .vis-timeline .vis-item.vis-selected { border: 2px solid #005bd1 !important; box-shadow: 0 0 0 2px rgba(0,91,209,0.25); }
+    /* Ensure we target vis items: both box and range types */
+    .vis-timeline .vis-item { cursor: pointer; }
+    .vis-timeline .vis-item.vis-range .vis-item-overflow {
+      /* widen hit area a bit */
+      padding-left: 4px; padding-right: 4px;
+    }
+    .vis-timeline .vis-item.vis-range.item-success, .vis-timeline .vis-item.vis-box.item-success { background-color: #e6ffed; border-color: #34d058; }
+    .vis-timeline .vis-item.vis-range.item-failed,  .vis-timeline .vis-item.vis-box.item-failed  { background-color: #ffeef0; border-color: #d73a49; }
+    .vis-timeline .vis-item.vis-range.item-started, .vis-timeline .vis-item.vis-box.item-started { background-color: #fff5b1; border-color: #d29922; }
+    .vis-timeline .vis-item.vis-range.item-unknown, .vis-timeline .vis-item.vis-box.item-unknown { background-color: #f6f8fa; border-color: #6a737d; }
+    /* hover highlight */
+    .vis-timeline .vis-item:hover { filter: brightness(0.9); }
+  </style>
+  <script src="https://unpkg.com/vis-data@latest/standalone/umd/vis-data.min.js"></script>
+  <script src="https://unpkg.com/vis-timeline@latest/standalone/umd/vis-timeline-graph2d.min.js"></script>
+  </head>
+<body>
+  <div id="app">
+    <div id="timelineWrap">
+      <div id="timeline"></div>
+    </div>
+    <div id="detailsPanel">
+      <div id="detailsContent"></div>
+    </div>
+  </div>
+  <div id="hoverTooltip"></div>
+  <script>
+    function toRFC3339(d){ return new Date(d).toISOString(); }
+    async function loadTimelineWindow(start, end, offset) {
+      const qs = new URLSearchParams({ limit: '500', offset: String(offset||0), start: toRFC3339(start), end: toRFC3339(end) });
+      const res = await fetch(`/api/timeline?${qs.toString()}`);
+      if (!res.ok) throw new Error('failed to load');
+      return res.json();
+    }
+    async function init() {
+      const container = document.getElementById('timeline');
+      const groups = new vis.DataSet();
+      const items = new vis.DataSet();
+
+      const now = Date.now();
+      let visibleStart = now - 24*60*60*1000; // last 24h
+      let visibleEnd = now;
+
+      // initial load for last 24h
+      {
+        let offset = 0;
+        const limit = 500;
+        while (true) {
+          const data = await loadTimelineWindow(visibleStart, visibleEnd, offset);
+          groups.update(data.groups);
+          items.update(data.items);
+          offset += limit;
+          if (data.items.length === 0 || (data.offset + data.items.length) >= data.total) break;
+        }
+      }
+
+      const timeline = new vis.Timeline(container, items, groups, {
+        stack: false,
+        showCurrentTime: true,
+        zoomKey: 'ctrlKey',
+        start: new Date(visibleStart),
+        end: new Date(visibleEnd)
+      });
+
+      let loading = false;
+      async function maybeLoadMore() {
+        if (loading) return;
+        const range = timeline.getWindow();
+        const newStart = range.start.getTime();
+        const newEnd = range.end.getTime();
+        const needEarlier = newStart < visibleStart;
+        const needLater = newEnd > visibleEnd;
+        if (!needEarlier && !needLater) return;
+        loading = true;
+        try {
+          const fetchStart = needEarlier ? newStart : visibleStart;
+          const fetchEnd = needLater ? newEnd : visibleEnd;
+          let offset = 0;
+          const limit = 500;
+          while (true) {
+            const data = await loadTimelineWindow(fetchStart, fetchEnd, offset);
+            groups.update(data.groups);
+            items.update(data.items);
+            offset += limit;
+            if (data.items.length === 0 || (data.offset + data.items.length) >= data.total) break;
+          }
+          if (needEarlier) visibleStart = newStart;
+          if (needLater) visibleEnd = newEnd;
+        } finally {
+          loading = false;
+        }
+      }
+      timeline.on('rangechanged', maybeLoadMore);
+      timeline.on('rangechange', maybeLoadMore);
+
+      const cache = new Map();
+      async function getTask(id) {
+        if (cache.has(id)) return cache.get(id);
+        const res = await fetch(`/api/task?id=${encodeURIComponent(id)}`);
+        if (!res.ok) throw new Error('fetch failed');
+        const data = await res.json();
+        cache.set(id, data);
+        return data;
+      }
+
+      // Hover tooltip logic
+      let hoveredId = null;
+      container.addEventListener('mousemove', async (ev) => {
+        const props = timeline.getEventProperties(ev);
+        const tooltip = document.getElementById('hoverTooltip');
+        if (!props || !props.item) {
+          hoveredId = null;
+          tooltip.style.display = 'none';
+          return;
+        }
+        const id = props.item;
+        if (id !== hoveredId) {
+          hoveredId = id;
+          try {
+            const task = await getTask(id);
+            let details = task.details;
+            if (typeof details === 'string') {
+              try { details = JSON.parse(details); } catch {}
+            }
+            function stripStacktrace(obj){
+              if (obj == null) return obj;
+              if (Array.isArray(obj)) return obj.map(stripStacktrace);
+              if (typeof obj === 'object') {
+                const out = {};
+                for (const k in obj) {
+                  if (k === 'stacktrace') continue;
+                  out[k] = stripStacktrace(obj[k]);
+                }
+                return out;
+              }
+              return obj;
+            }
+            const cleaned = stripStacktrace(details);
+            tooltip.textContent = cleaned ? JSON.stringify(cleaned, null, 2) : 'No details';
+          } catch {}
+        }
+        // position tooltip
+        const pad = 10;
+        tooltip.style.left = (ev.clientX + pad) + 'px';
+        tooltip.style.top = (ev.clientY + pad) + 'px';
+        tooltip.style.display = 'block';
+      });
+      container.addEventListener('mouseleave', () => {
+        document.getElementById('hoverTooltip').style.display = 'none';
+        hoveredId = null;
+      });
+
+      // Click to pin in side panel
+      container.addEventListener('click', async (ev) => {
+        const props = timeline.getEventProperties(ev);
+        if (props && props.item) {
+          const id = props.item;
+          try {
+            const task = await getTask(id);
+            const box = document.getElementById('detailsContent');
+            box.textContent = JSON.stringify(task, null, 2);
+            timeline.setSelection(id, { focus: false });
+          } catch {}
+        }
+      });
+
+      // We rely on item.className from API and keep template minimal to draw plain bars
+      timeline.setOptions({ template: function(){ return ''; } });
+      window.timeline = timeline;
+    }
+    window.addEventListener('DOMContentLoaded', init);
+  </script>
+
+</body>
+</html>
+
+

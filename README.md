@@ -2,19 +2,20 @@
 
 This tools helps you visualize historical data from any Metabase instance.
 
-You can see background tasks such as subscriptions in a timeline, with details on the related resources such as questions, dashboards, and notification destinations.
+You can see background tasks such as subscriptions in a timeline, with details on the related resources such as questions, dashboards, and notification destinations (not yet implemented).
+
+![](./screenshot.png)
 
 ## How it works
 
 ```
-$ metabase-visualizer my-instance.db
-Created new database at /Users/rolodato/my-instance.db
-Opening the web UI at <http://localhost:3333>...
+$ go run main.go
+listening at http://localhost:3333
 ```
 
-`metabase-visualizer` reads or creates the DuckDB database at the file `./my-database.db`.
+`metabase-visualizer` reads or creates the DuckDB database at the file `./db.db`.
 
-When you load an empty database, at a minimum you'll need to provide:
+When you load an empty database, go to `/ingest` and you'll need to provide:
 
 * URL for the Metabase instance
 * An admin API key for this instance

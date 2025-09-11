@@ -19,7 +19,7 @@ When you load an empty database, at a minimum you'll need to provide:
 * URL for the Metabase instance
 * An admin API key for this instance
 
-The API key will *not* be stored in the visualizer database. It is only needed to ingest data from the Metabase API. It is not needed to visualize already-ingested data.
+The API key will *not* be stored in the visualizer database. It is kept in memory by the backend and only used to ingest data from the Metabase API. It is not needed to visualize already-ingested data.
 
 ## Why not Usage Analytics?
 
@@ -50,6 +50,12 @@ There are benefits to parsing logs, such as not requiring customers to install/u
 In theory, yes, because DuckDB supports WASM. I decided against this to not spend as many [innovation tokens](https://boringtechnology.club/#17) on an unverified concept.
 
 The backend is written in Node.js in case it ever makes sense to run this in a browser in the future, while hoping that performance is not an issue for the volume/complexity of data that we're handling.
+
+## Why does this need a database? Can't we load and filter all the data on the browser?
+
+The volume of data we're expecting to analyze with this tool is probably manageable by most browsers, but we don't have much room to grow.
+
+Having a database makes it possible to ingest data from a Metabase instance once and share it with others as a convenient single file.
 
 ## Similar tools
 

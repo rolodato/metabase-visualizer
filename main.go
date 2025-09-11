@@ -30,7 +30,149 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		if err := templates.IndexTemplate.Execute(w, nil); err != nil {
+			log.Printf("failed to render index template: %v", err)
+			http.Error(w, "failed to render page", http.StatusInternalServerError)
+			return
+		}
+	})
 
+	mux.HandleFunc("/api/timeline", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		limit := 500
+		offset := 0
+		if v := r.URL.Query().Get("limit"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 5000 {
+				limit = n
+			}
+		}
+		if v := r.URL.Query().Get("offset"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+				offset = n
+			}
+		}
+
+		// Optional time window filtering [start, end] (RFC3339). If provided, return tasks overlapping the window.
+		var (
+			filterStart time.Time
+			filterEnd   time.Time
+			haveStart   bool
+			haveEnd     bool
+		)
+		if v := r.URL.Query().Get("start"); v != "" {
+			if t, err := time.Parse(time.RFC3339, v); err == nil {
+				filterStart = t
+				haveStart = true
+			}
+		}
+		if v := r.URL.Query().Get("end"); v != "" {
+			if t, err := time.Parse(time.RFC3339, v); err == nil {
+				filterEnd = t
+				haveEnd = true
+			}
+		}
+
+		var total int
+		if haveStart && haveEnd {
+			// Count tasks overlapping the window: started_at <= end AND (ended_at IS NULL OR ended_at >= start)
+			if err := db.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM task WHERE started_at <= ? AND (ended_at IS NULL OR ended_at >= ?)", filterEnd, filterStart).Scan(&total); err != nil {
+				log.Printf("timeline count failed: %v", err)
+				http.Error(w, `{"error":"count failed"}`, http.StatusInternalServerError)
+				return
+			}
+		} else {
+			if err := db.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM task").Scan(&total); err != nil {
+				log.Printf("timeline count failed: %v", err)
+				http.Error(w, `{"error":"count failed"}`, http.StatusInternalServerError)
+				return
+			}
+		}
+
+		var rows *sql.Rows
+		var err error
+		if haveStart && haveEnd {
+			rows, err = db.QueryContext(r.Context(), "SELECT id, task, started_at, ended_at, status FROM task WHERE started_at <= ? AND (ended_at IS NULL OR ended_at >= ?) ORDER BY started_at DESC LIMIT ? OFFSET ?", filterEnd, filterStart, limit, offset)
+		} else {
+			rows, err = db.QueryContext(r.Context(), "SELECT id, task, started_at, ended_at, status FROM task ORDER BY started_at DESC LIMIT ? OFFSET ?", limit, offset)
+		}
+		if err != nil {
+			log.Printf("timeline query failed: %v", err)
+			http.Error(w, `{"error":"query failed"}`, http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+
+		type timelineGroup struct {
+			ID      string `json:"id"`
+			Content string `json:"content"`
+		}
+		type timelineItem struct {
+			ID        string     `json:"id"`
+			Group     string     `json:"group"`
+			Start     time.Time  `json:"start"`
+			End       *time.Time `json:"end,omitempty"`
+			Content   string     `json:"content"`
+			Status    string     `json:"status"`
+			ClassName string     `json:"className,omitempty"`
+		}
+		type timelineResponse struct {
+			Total  int             `json:"total"`
+			Limit  int             `json:"limit"`
+			Offset int             `json:"offset"`
+			Groups []timelineGroup `json:"groups"`
+			Items  []timelineItem  `json:"items"`
+		}
+
+		groupsMap := map[string]timelineGroup{}
+		var items []timelineItem
+
+		for rows.Next() {
+			var (
+				id    string
+				task  string
+				started time.Time
+				ended   sql.NullTime
+				status string
+			)
+			if err := rows.Scan(&id, &task, &started, &ended, &status); err != nil {
+				log.Printf("timeline scan failed: %v", err)
+				http.Error(w, `{"error":"scan failed"}`, http.StatusInternalServerError)
+				return
+			}
+			if _, ok := groupsMap[task]; !ok {
+				groupsMap[task] = timelineGroup{ID: task, Content: task}
+			}
+			var endPtr *time.Time
+			if ended.Valid {
+				endPtr = &ended.Time
+			}
+			items = append(items, timelineItem{
+				ID: id,
+				Group: task,
+				Start: started,
+				End: endPtr,
+				Content: "",
+				Status: status,
+				ClassName: "item-" + status,
+			})
+		}
+		if err := rows.Err(); err != nil {
+			log.Printf("timeline rows err: %v", err)
+			http.Error(w, `{"error":"rows failed"}`, http.StatusInternalServerError)
+			return
+		}
+
+		groups := make([]timelineGroup, 0, len(groupsMap))
+		for _, g := range groupsMap {
+			groups = append(groups, g)
+		}
+
+		resp := timelineResponse{Total: total, Limit: limit, Offset: offset, Groups: groups, Items: items}
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 
 	// GET /ingest renders a barebones HTML form; POST /ingest processes the form
@@ -136,7 +278,7 @@ func ingestFromMetabase(ctx context.Context, db *sql.DB, apiKey string, baseURL 
 		if err != nil {
 			return err
 		}
-		stmt, err := tx.PrepareContext(ctx, "INSERT INTO task (id, task, details, started_at, ended_at, duration) VALUES (?, ?, CAST(? AS JSON), ?, ?, ?) ON CONFLICT (id) DO NOTHING")
+		stmt, err := tx.PrepareContext(ctx, "INSERT INTO task (id, task, details, started_at, ended_at, duration, status) VALUES (?, ?, CAST(? AS JSON), ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING")
 		if err != nil {
 			_ = tx.Rollback()
 			return err
@@ -166,7 +308,7 @@ func ingestFromMetabase(ctx context.Context, db *sql.DB, apiKey string, baseURL 
 			}
 
 			idStr := strconv.Itoa(t.ID)
-			res, err := stmt.ExecContext(ctx, idStr, t.Task, details, t.StartedAt, endedAt, duration)
+			res, err := stmt.ExecContext(ctx, idStr, t.Task, details, t.StartedAt, endedAt, duration, t.Status)
 			if err != nil {
 				stmt.Close()
 				_ = tx.Rollback()

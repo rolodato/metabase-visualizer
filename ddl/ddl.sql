@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS task (
     started_at TIMESTAMPTZ NOT NULL,
     ended_at TIMESTAMPTZ,
     duration INTEGER,
+    status VARCHAR NOT NULL,
 );
 
 COMMIT;

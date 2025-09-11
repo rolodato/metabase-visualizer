@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ingest</title>
+  <meta name="robots" content="noindex,nofollow">
+</head>
+<body>
+  <h1>Ingest</h1>
+  <form action="/ingest" method="post">
+    <div>
+      <label for="api_key">API key</label>
+      <input id="api_key" name="api_key" type="password" required>
+    </div>
+    <div>
+      <label for="metabase_url">Metabase URL</label>
+      <input id="metabase_url" name="metabase_url" type="url" placeholder="https://metabase.example.com" required>
+    </div>
+    <div>
+      <button type="submit">Submit</button>
+    </div>
+  </form>
+</body>
+</html>
+
+

@@ -7,10 +7,17 @@
   <meta name="robots" content="noindex,nofollow">
   <link href="https://unpkg.com/vis-timeline@latest/styles/vis-timeline-graph2d.min.css" rel="stylesheet">
   <style>
-    #timeline { height: 80vh; border: 1px solid #ccc; }
-    #app { display: flex; gap: 16px; }
-    #timelineWrap { flex: 1; min-width: 0; }
-    #detailsPanel { width: 360px; border: 1px solid #ccc; padding: 8px; height: 80vh; overflow: auto; }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; overflow: hidden; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; margin: 0; padding: 8px 16px; color: #24292e; display: flex; flex-direction: column; }
+    #header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; flex-shrink: 0; }
+    #header h1 { font-size: 16px; margin: 0; }
+    #header a { font-size: 13px; color: #0969da; text-decoration: none; }
+    #header a:hover { text-decoration: underline; }
+    #app { display: flex; gap: 16px; flex: 1; min-height: 0; }
+    #timelineWrap { flex: 1; min-width: 0; overflow-y: auto; }
+    #timeline { border: 1px solid #ccc; }
+    #detailsPanel { width: 360px; border: 1px solid #ccc; padding: 8px; overflow: auto; flex-shrink: 0; }
     #detailsPanel h2 { margin: 0 0 8px 0; font-size: 14px; }
     #detailsContent { white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; font-size: 12px; }
     #hoverTooltip { position: fixed; display: none; background: #fff; border: 1px solid #ccc; padding: 6px 8px; border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.15); z-index: 1000; max-width: 360px; pointer-events: none; font-size: 12px; white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
@@ -32,12 +39,16 @@
   <script src="https://unpkg.com/vis-timeline@latest/standalone/umd/vis-timeline-graph2d.min.js"></script>
   </head>
 <body>
+  <div id="header">
+    <h1>Metabase Task Timeline</h1>
+    <a href="/ingest">Re-import</a>
+  </div>
   <div id="app">
     <div id="timelineWrap">
       <div id="timeline"></div>
     </div>
     <div id="detailsPanel">
-      <div id="detailsContent"></div>
+      <div id="detailsContent"><span style="color:#57606a">Click a task to view details</span></div>
     </div>
   </div>
   <div id="hoverTooltip"></div>
@@ -53,6 +64,15 @@
       const container = document.getElementById('timeline');
       const groups = new vis.DataSet();
       const items = new vis.DataSet();
+
+      let metabaseURL = '';
+      try {
+        const settingsRes = await fetch('/api/settings');
+        if (settingsRes.ok) {
+          const settings = await settingsRes.json();
+          metabaseURL = (settings.metabase_url || '').replace(/\/+$/, '');
+        }
+      } catch {}
 
       const now = Date.now();
       let visibleStart = now - 24*60*60*1000; // last 24h
@@ -72,11 +92,48 @@
       }
 
       const timeline = new vis.Timeline(container, items, groups, {
-        stack: false,
+        stack: true,
+        margin: { item: { horizontal: 0, vertical: 2 } },
         showCurrentTime: true,
-        zoomKey: 'ctrlKey',
+        zoomKey: 'metaKey',
         start: new Date(visibleStart),
-        end: new Date(visibleEnd)
+        end: new Date(visibleEnd),
+        groupOrder: (a, b) => (a.content || '').localeCompare(b.content || '')
+      });
+
+      // Horizontal panning: trackpad swipe + middle-mouse drag
+      container.addEventListener('wheel', (ev) => {
+        if (Math.abs(ev.deltaX) > Math.abs(ev.deltaY)) {
+          ev.preventDefault();
+          const range = timeline.getWindow();
+          const span = range.end.getTime() - range.start.getTime();
+          const shift = (ev.deltaX / container.clientWidth) * span;
+          timeline.setWindow(range.start.getTime() + shift, range.end.getTime() + shift, { animation: false });
+        }
+      }, { passive: false });
+
+      let midDrag = null;
+      container.addEventListener('mousedown', (ev) => {
+        if (ev.button === 1) {
+          ev.preventDefault();
+          midDrag = { x: ev.clientX, y: ev.clientY, range: timeline.getWindow() };
+        }
+      });
+      window.addEventListener('mousemove', (ev) => {
+        if (!midDrag) return;
+        ev.preventDefault();
+        const dx = ev.clientX - midDrag.x;
+        const dy = ev.clientY - midDrag.y;
+        // horizontal: pan time axis
+        const span = midDrag.range.end.getTime() - midDrag.range.start.getTime();
+        const shift = -(dx / container.clientWidth) * span;
+        timeline.setWindow(midDrag.range.start.getTime() + shift, midDrag.range.end.getTime() + shift, { animation: false });
+        // vertical: scroll the wrapper
+        container.parentElement.scrollTop -= (ev.clientY - (midDrag._lastY || midDrag.y));
+        midDrag._lastY = ev.clientY;
+      });
+      window.addEventListener('mouseup', (ev) => {
+        if (ev.button === 1) midDrag = null;
       });
 
       let loading = false;
@@ -175,7 +232,20 @@
           try {
             const task = await getTask(id);
             const box = document.getElementById('detailsContent');
-            box.textContent = JSON.stringify(task, null, 2);
+            box.innerHTML = '';
+            if (metabaseURL) {
+              const link = document.createElement('a');
+              link.href = metabaseURL + '/api/task/' + encodeURIComponent(id);
+              link.target = '_blank';
+              link.rel = 'noopener';
+              link.textContent = 'View in Metabase';
+              link.style.cssText = 'display:inline-block;margin-bottom:8px;color:#005bd1;';
+              box.appendChild(link);
+              box.appendChild(document.createElement('br'));
+            }
+            const pre = document.createElement('span');
+            pre.textContent = JSON.stringify(task, null, 2);
+            box.appendChild(pre);
             timeline.setSelection(id, { focus: false });
           } catch {}
         }
@@ -190,5 +260,3 @@
 
 </body>
 </html>
-
-

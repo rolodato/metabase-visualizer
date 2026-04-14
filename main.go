@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"time"
+    // "sort"
 
 	_ "github.com/marcboeker/go-duckdb/v2"
 	"github.com/rolodato/metabase-visualizer/ddl"
@@ -32,6 +33,17 @@ func main() {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
+			return
+		}
+		var count int
+		if err := db.QueryRowContext(r.Context(), "SELECT COUNT(*) FROM task").Scan(&count); err != nil {
+			log.Printf("failed to count tasks: %v", err)
+		}
+		if count == 0 {
+			if err := templates.IngestTemplate.Execute(w, nil); err != nil {
+				log.Printf("failed to render ingest template: %v", err)
+				http.Error(w, "failed to render page", http.StatusInternalServerError)
+			}
 			return
 		}
 		if err := templates.IndexTemplate.Execute(w, nil); err != nil {
@@ -170,6 +182,7 @@ func main() {
 		for _, g := range groupsMap {
 			groups = append(groups, g)
 		}
+		// sort.Slice(groups, func(i, j int) bool { return groups[i].Content < groups[j].Content })
 
 		resp := timelineResponse{Total: total, Limit: limit, Offset: offset, Groups: groups, Items: items}
 		_ = json.NewEncoder(w).Encode(resp)
@@ -236,6 +249,25 @@ func main() {
 		})
 	})
 
+	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		rows, err := db.QueryContext(r.Context(), "SELECT key, value FROM setting")
+		if err != nil {
+			http.Error(w, `{"error":"query failed"}`, http.StatusInternalServerError)
+			return
+		}
+		defer rows.Close()
+		settings := map[string]string{}
+		for rows.Next() {
+			var k, v string
+			if err := rows.Scan(&k, &v); err != nil {
+				continue
+			}
+			settings[k] = v
+		}
+		_ = json.NewEncoder(w).Encode(settings)
+	})
+
 	// GET /ingest renders a barebones HTML form; POST /ingest processes the form
 	mux.HandleFunc("/ingest", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -262,14 +294,18 @@ func main() {
 				return
 			}
 
+			metabaseBase := parsedURL.Scheme + "://" + parsedURL.Host
+			if _, err := db.ExecContext(r.Context(), "INSERT INTO setting (key, value) VALUES ('metabase_url', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", metabaseBase); err != nil {
+				log.Printf("failed to save metabase_url setting: %v", err)
+			}
+
 			if err := ingestFromMetabase(r.Context(), db, apiKey, parsedURL); err != nil {
 				log.Printf("ingestion failed: %v", err)
 				http.Error(w, "ingestion failed", http.StatusInternalServerError)
 				return
 			}
 
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte("ingestion started"))
+			http.Redirect(w, r, "/", http.StatusSeeOther)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
